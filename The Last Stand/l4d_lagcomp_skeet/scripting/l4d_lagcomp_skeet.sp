@@ -5,7 +5,7 @@
 #include <sdkhooks>
 #include <dhooks>
 
-#define PLUGIN_VERSION "1.4"
+#define PLUGIN_VERSION "1.4.1"
 
 public Plugin myinfo =
 {
@@ -95,12 +95,32 @@ public void OnPluginStart()
 	delete gd;
 }
 
-int g_iSaveClient;
-int g_iSave_m_isAttemptingToPounce;
+// When the pounce interrupt budget runs out, CTerrorPlayer::OnTakeDamageInternal fires pounce_stopped, calls
+// OnPounceEnded() (which clears m_isAttemptingToPounce) and then TakeDamage() on the hunter itself with a copy of
+// the same CTakeDamageInfo (same attacker, inflictor and type; damage = m_iHealth + damage) to kill it. That nested
+// call re-enters this detour with the same lag-compensated attacker, so re-arming the flag there sends the engine
+// down the same branch again, until the main thread's stack runs out. Only the outermost call per victim is ours.
+int g_iDepth[MAXPLAYERS+1];
+int g_iDepthTick[MAXPLAYERS+1];
+int g_iSave_m_isAttemptingToPounce[MAXPLAYERS+1] = {-1, ...};
+int g_iSet_m_isAttemptingToPounce[MAXPLAYERS+1];
 MRESReturn DTR_OnTakeDamageInternal(int victim, DHookParam hParams)
 {
-	g_iSaveClient = -1;
-	g_iSave_m_isAttemptingToPounce = -1;
+	if (victim < 1 || victim > MaxClients)
+		return MRES_Ignored;
+
+	// Damage is dispatched synchronously, so a depth left over from an earlier tick is from a post hook that never ran.
+	int tick = GetGameTickCount();
+	if (g_iDepthTick[victim] != tick)
+	{
+		g_iDepthTick[victim] = tick;
+		g_iDepth[victim] = 0;
+	}
+
+	if (g_iDepth[victim]++ > 0)
+		return MRES_Ignored;
+
+	g_iSave_m_isAttemptingToPounce[victim] = -1;
 
 	int ability = GetEntPropEnt(victim, Prop_Send, "m_customAbility");
 	if (ability == -1 || !IsAbilityLunge(ability))
@@ -119,15 +139,15 @@ MRESReturn DTR_OnTakeDamageInternal(int victim, DHookParam hParams)
 	 	return MRES_Ignored;
 	}
 
-	g_iSaveClient = victim;
 	float flTargetTime = GetLagCompTargetTime(attacker);
 
 	if (GetEntProp(ability, Prop_Send, "m_isLunging"))
 	{
 		float flLungeStartTime = GetEntPropFloat(ability, Prop_Send, "m_lungeStartTime");
 
-		g_iSave_m_isAttemptingToPounce = GetEntProp(victim, Prop_Send, "m_isAttemptingToPounce");
-		SetEntProp(victim, Prop_Send, "m_isAttemptingToPounce", flTargetTime >= flLungeStartTime);
+		g_iSave_m_isAttemptingToPounce[victim] = GetEntProp(victim, Prop_Send, "m_isAttemptingToPounce");
+		g_iSet_m_isAttemptingToPounce[victim] = flTargetTime >= flLungeStartTime;
+		SetEntProp(victim, Prop_Send, "m_isAttemptingToPounce", g_iSet_m_isAttemptingToPounce[victim]);
 	}
 	else
 	{
@@ -136,8 +156,9 @@ MRESReturn DTR_OnTakeDamageInternal(int victim, DHookParam hParams)
 		{
 			float flLungeEndTime = lungeCooldownTiemr.m_timestamp - lungeCooldownTiemr.m_duration;
 
-			g_iSave_m_isAttemptingToPounce = GetEntProp(victim, Prop_Send, "m_isAttemptingToPounce");
-			SetEntProp(victim, Prop_Send, "m_isAttemptingToPounce", flTargetTime < flLungeEndTime);
+			g_iSave_m_isAttemptingToPounce[victim] = GetEntProp(victim, Prop_Send, "m_isAttemptingToPounce");
+			g_iSet_m_isAttemptingToPounce[victim] = flTargetTime < flLungeEndTime;
+			SetEntProp(victim, Prop_Send, "m_isAttemptingToPounce", g_iSet_m_isAttemptingToPounce[victim]);
 		}
 	}
 
@@ -146,14 +167,19 @@ MRESReturn DTR_OnTakeDamageInternal(int victim, DHookParam hParams)
 
 MRESReturn DTR_OnTakeDamageInternal_Post(int victim, DHookParam hParams)
 {
-	if (g_iSaveClient != victim)
+	if (victim < 1 || victim > MaxClients || g_iDepth[victim] == 0 || g_iDepthTick[victim] != GetGameTickCount())
 		return MRES_Ignored;
 
-	g_iSaveClient = -1;
-	if (g_iSave_m_isAttemptingToPounce != -1)
+	if (--g_iDepth[victim] > 0)
+		return MRES_Ignored;
+
+	if (g_iSave_m_isAttemptingToPounce[victim] != -1)
 	{
-		SetEntProp(victim, Prop_Send, "m_isAttemptingToPounce", g_iSave_m_isAttemptingToPounce);
-		g_iSave_m_isAttemptingToPounce = -1;
+		// Put the old value back only if the engine left ours alone: a skeet clears the flag in OnPounceEnded(),
+		// and restoring a saved 1 over that would re-arm a pounce that has ended.
+		if (GetEntProp(victim, Prop_Send, "m_isAttemptingToPounce") == g_iSet_m_isAttemptingToPounce[victim])
+			SetEntProp(victim, Prop_Send, "m_isAttemptingToPounce", g_iSave_m_isAttemptingToPounce[victim]);
+		g_iSave_m_isAttemptingToPounce[victim] = -1;
 	}
 
 	return MRES_Ignored;
